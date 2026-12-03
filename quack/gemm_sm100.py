@@ -1286,9 +1286,19 @@ class GemmSm100(GemmTmaBase):
             warp_idx >= self.ab_load_warp_id
             and warp_idx < self.ab_load_warp_id + self.num_ab_load_warps
         ):
-            # PDL: wait for prior kernel before any TMA loads (matches cutlass C++ main_load)
-            if const_expr(self.use_pdl):
+            # PDL: wait for prior kernel before any TMA loads (matches cutlass C++ main_load).
+            # If the first tile is found without reading gmem, wait just before its first
+            # loads instead, so that the tile decode and partitioning (whose kernel-parameter
+            # reads miss the cold constant cache) overlap the prior kernel's tail.
+            defer_pdl_wait = const_expr(
+                self.use_pdl
+                and not (varlen_m or varlen_k or self.gather_A)
+                and getattr(tile_sched_params, "ag", None) is None
+                and getattr(tile_sched_params, "batch_idx_permute", None) is None
+            )
+            if const_expr(self.use_pdl and not defer_pdl_wait):
                 cute.arch.griddepcontrol_wait()
+            pdl_wait_pending = Boolean(defer_pdl_wait)
             if const_expr(self.gather_A):
                 cute.arch.setmaxregister_decrease(self.num_regs_other)
             # Persistent tile scheduling loop
@@ -1465,6 +1475,10 @@ class GemmSm100(GemmTmaBase):
                     k_tile_total, split_idx
                 )
                 iket.range_push("tma_load")
+                if const_expr(defer_pdl_wait):
+                    if pdl_wait_pending:
+                        cute.arch.griddepcontrol_wait()
+                        pdl_wait_pending = Boolean(False)
                 if const_expr(not self.gather_A):
                     ab_producer_state = self.load_tma(
                         ab_pipeline,
