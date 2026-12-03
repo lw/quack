@@ -568,7 +568,9 @@ class GemmSm100(GemmTmaBase):
             self.c_layout,
             epilogue_args,
             prefetch_A_idx,
-            cutlass.memory.get_smem_capacity_in_bytes(f"sm_{self.arch}"),  # smem_capacity
+            # Capacity of the compile target, not of the class's arch family tag (100):
+            # sm_107 allows 327 KiB per CTA vs 227 KiB on sm_100/sm_103/sm_110.
+            cutlass.memory.get_smem_capacity_in_bytes(),  # smem_capacity
             self.occupancy,
             self.epi_smem_warp_shape_mnk(),
         )
