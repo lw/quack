@@ -364,6 +364,19 @@ class GemmSm100(GemmTmaBase):
         )
         return 512 if wide else 256
 
+    def _smem_capacity(self) -> int:
+        """Per-CTA smem budget for the stage computation: the compile target's capacity,
+        not that of the class's arch family tag (100). sm_107 allows 327 KiB per CTA vs
+        227 KiB on sm_100/sm_103/sm_110."""
+        capacity = cutlass.memory.get_smem_capacity_in_bytes()
+        if self.a_unpack or self.b_unpack:
+            # TMA-unpacked fp4/fp6 operands give wrong results on sm_107 once the
+            # SharedStorage passes ~322 KiB (seen with a C load: mxfp8 x mxfp4, 256x64
+            # 2-CTA, 13 A/B + 4 D stages = 329728 B; 321536 B was fine; root cause not
+            # found). Keep the unpack path on the sm_100 budget it was validated with.
+            capacity = min(capacity, cutlass.memory.get_smem_capacity_in_bytes("sm_100"))
+        return capacity
+
     def epi_smem_warp_shape_mnk(self):
         # Mirrors cutlass.utils.blackwell_helpers.compute_epilogue_tile_shape:
         # the epilogue tmem layout uses two M warps and two N warps when the
@@ -568,9 +581,7 @@ class GemmSm100(GemmTmaBase):
             self.c_layout,
             epilogue_args,
             prefetch_A_idx,
-            # Capacity of the compile target, not of the class's arch family tag (100):
-            # sm_107 allows 327 KiB per CTA vs 227 KiB on sm_100/sm_103/sm_110.
-            cutlass.memory.get_smem_capacity_in_bytes(),  # smem_capacity
+            self._smem_capacity(),
             self.occupancy,
             self.epi_smem_warp_shape_mnk(),
         )

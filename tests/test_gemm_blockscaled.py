@@ -1278,3 +1278,32 @@ def test_mxfp8_split_k_staged_rejected():
             split_k_mode=SplitKMode.SEPARATE,
             tuned=False,
         )
+
+
+@pytest.mark.parametrize("fmt_pair", [("mxfp8_e4m3", "mxfp4"), ("mxfp4", "mxfp8_e4m3")])
+def test_blockscaled_gemm_mixed_unpack_c_deep_pipeline(fmt_pair):
+    """TMA-unpacked operand + C load on a 256x64 2-CTA tile: on sm_107 the 327 KiB smem
+    budget gave this config 13 A/B + 4 D stages and wrong results; the unpack path stays on
+    the 227 KiB budget (GemmSm100._smem_capacity)."""
+    from quack.gemm_config import GemmConfig
+    from quack.gemm_interface import _prep_blockscaled, _unpack_operand, gemm_tuned
+
+    if torch.cuda.get_device_capability()[0] not in (10, 11):
+        pytest.skip("SM100-family pinned 2-CTA config")
+    m, n, k = 256, 256, 512
+    A = _mixed_operand(fmt_pair[0], m, k, seed=0)
+    B = _mixed_operand(fmt_pair[1], n, k, seed=1).mT
+    C = torch.randn(m, n, device="cuda", dtype=torch.bfloat16)
+    cfg = GemmConfig(
+        tile_m=256, tile_n=64, cluster_m=2, cluster_n=1, pingpong=False,
+        is_dynamic_persistent=True, device_capacity=10,
+    )
+    opA, opB = _unpack_operand(A), _unpack_operand(B)
+    SFA, SFB, fa, fb = _prep_blockscaled(opA, opB)
+    out = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+    gemm_tuned.fn(
+        opA.data, opB.data, out, C=C, config=cfg, SFA=SFA, SFB=SFB, bs_format_a=fa, bs_format_b=fb
+    )
+    ref = gemm_blockscaled_ref(A, B, out_dtype=torch.float32) + C.float()
+    rel = (out.float() - ref).abs().max().item() / ref.abs().max().item()
+    assert rel < 5e-3, f"{fmt_pair}: rel_err={rel}"
