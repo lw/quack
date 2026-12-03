@@ -2801,11 +2801,29 @@ class GemmSm100(GemmTmaBase):
         if const_expr(has_tile_load):
             epi_bytes += epi_smem_bytes.c_stage * epi_c_stage
 
+        # SharedStorage packs [sAIdx][sD|sC|epi op smem][sA|sB][sSFA][sSFB], each region
+        # Align[1024] and the struct size rounded up to 1024. The byte sums here can't see
+        # the pads (< 1 KiB each) after sAIdx, after the epi op smem, and after SFA / SFB
+        # totals that are not 1024-multiples. Reserve a quantum for each pad that can be
+        # nonzero, as GemmSm90._compute_stages does; otherwise the epi-stage refinement
+        # below can fill smem to the exact byte and the real struct overflows at launch
+        # (hit with sm_107's 327 KiB: mxfp8 256x256 2-CTA + norm_act epilogue).
+        op_smem_bytes = epi_smem_bytes.unstaged + epi_smem_bytes.d_stage + epi_smem_bytes.c_stage
+        align_pad_bytes = (1024 if op_smem_bytes else 0) + (
+            1024 if prefetch_A_idx is not None else 0
+        )
+        if const_expr(blockscaled):
+            for sf_layout in (sfa_smem_layout_staged_one, sfb_smem_layout_staged_one):
+                if cute.size_in_bytes(sf_dtype, sf_layout) % 1024 != 0:
+                    align_pad_bytes += 1024
+
         # Calculate A/B/SFA/SFB stages:
         # Start with total smem per CTA (capacity / occupancy)
         # Subtract reserved bytes and initial C stages bytes
         # Divide remaining by bytes needed per A/B/SFA/SFB stage
-        remaining_bytes = smem_capacity // occupancy - mbar_helpers_bytes - epi_bytes
+        remaining_bytes = (
+            smem_capacity // occupancy - mbar_helpers_bytes - align_pad_bytes - epi_bytes
+        )
         ab_stage = remaining_bytes // ab_bytes_per_stage
 
         # Refine epilogue stages:
