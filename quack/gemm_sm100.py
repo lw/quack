@@ -1861,6 +1861,9 @@ class GemmSm100(GemmTmaBase):
             # Alloc tensor memory buffer
             tmem.allocate(self.num_tmem_alloc_cols)
             tmem.wait_for_alloc()
+            # No further allocation: give up the permit now (as cutlass C++ does), not
+            # on the exit path.
+            tmem.relinquish_alloc_permit()
 
             is_tma_warp = Boolean(warp_idx == self.epilog_warp_id[0])
 
@@ -2020,14 +2023,14 @@ class GemmSm100(GemmTmaBase):
                 tile_scheduler.advance_to_next_work()
                 work_tile = next_work_tile
 
+            # Dealloc the tensor memory buffer: the accumulator reads are complete, only
+            # the TMA stores' smem reads may still be in flight, so drain those after the
+            # (cross-CTA for 2-CTA MMA) dealloc handshake rather than before it.
+            tmem_alloc_barrier.arrive_and_wait()
+            tmem.free(acc_tmem_ptr)
             # Wait for D store complete
             if is_tma_warp:
                 epi_store_pipeline.producer_tail()
-
-            # Dealloc the tensor memory buffer
-            tmem.relinquish_alloc_permit()
-            tmem_alloc_barrier.arrive_and_wait()
-            tmem.free(acc_tmem_ptr)
 
     @cute.jit
     def _make_gather_A_copy(
