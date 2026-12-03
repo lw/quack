@@ -1189,6 +1189,77 @@ def test_blockscaled_varlen_m_tile_cluster(fmt, b_major, tile_cluster):
     assert err < 5e-3, f"varlen_m {fmt} tile={tile_cluster} max_err={err}"
 
 
+# -- Small M: short A TMA box (SM100) --
+
+_IS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (10, 11)
+
+
+def _gemm_pinned(A, B, tile_mn, cluster_m):
+    """Blockscaled GEMM with a pinned config (the interface's gemm() takes no config)."""
+    from quack import gemm_interface as gi
+    from quack.gemm_config import GemmConfig
+
+    cfg = GemmConfig(
+        tile_m=tile_mn[0],
+        tile_n=tile_mn[1],
+        cluster_m=cluster_m,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=True,
+    )
+    opA, opB = gi._unpack_operand(A), gi._unpack_operand(B)
+    SFA, SFB, fa, fb = gi._prep_blockscaled(opA, opB)
+    out = torch.empty(opA.data.shape[0], opB.data.shape[-1], dtype=torch.bfloat16, device="cuda")
+    gi.gemm_tuned.fn(
+        opA.data, opB.data, out, config=cfg, SFA=SFA, SFB=SFB, bs_format_a=fa, bs_format_b=fb
+    )
+    return out, opA.data
+
+
+@pytest.mark.skipif(not _IS_SM100, reason="SM100/SM110 tile configs")
+@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4"])
+@pytest.mark.parametrize("m", [1, 16, 40, 100])
+@pytest.mark.parametrize("tile_mn,cluster_m", [((128, 128), 1), ((256, 64), 2), ((256, 128), 2)])
+def test_blockscaled_gemm_small_m_short_a_box(fmt, m, tile_mn, cluster_m):
+    """M below the CTA tile loads an A box of only ~M rows (gemm._sm100_short_a_box_rows);
+    the MMA still reads the whole tile, so the rows past the box are stale smem. Poison
+    them first (a NaN A through the same config) and check rows < M are unaffected."""
+    from quack.gemm import _sm100_short_a_box_rows
+
+    n, k = 256, 1024
+    if fmt == "mxfp8_e4m3":
+        P, PW = _quantized_operands(fmt, 512, n, k, False, seed=1)
+        P.qdata.view(torch.uint8).fill_(0x7F)  # e4m3 NaN
+        poisoned, _ = _gemm_pinned(P, PW, tile_mn, cluster_m)
+        assert poisoned.isnan().all()
+    A, B = _quantized_operands(fmt, m, n, k, False)
+    out, a_data = _gemm_pinned(A, B, tile_mn, cluster_m)
+    rows = _sm100_short_a_box_rows((10, 0), a_data, tile_mn[0], cluster_m, 1, None, True, False)
+    # m=100 rounds up to the full 128-row CTA tile: the standard box (control).
+    assert (rows is not None) == (m <= 64) and (rows is None or m <= rows)
+    ref = gemm_blockscaled_ref(A, B)
+    assert not out.isnan().any()
+    assert _rel_err(out, ref) < 5e-3, f"{fmt} m={m} tile={tile_mn}"
+
+
+def test_short_a_box_rows_gating():
+    from quack.gemm import _sm100_short_a_box_rows
+
+    a = torch.empty(16, 512, dtype=torch.uint8)
+    f = _sm100_short_a_box_rows
+    assert f((10, 0), a, 256, 2, 1, None, True, False) == 16
+    assert f((10, 0), a[:5], 128, 1, 1, None, True, False) == 16
+    assert f((10, 0), torch.empty(100, 512), 256, 2, 1, None, True, False) is None  # 128 rows
+    assert f((10, 0), torch.empty(128, 512), 128, 1, 1, None, True, False) is None
+    assert f((10, 0), a, 256, 2, 1, None, False, False) is None  # dense
+    assert f((10, 0), a, 256, 2, 1, None, True, True) is None  # varlen / gather / SFDCol
+    assert f((10, 0), a, 256, 2, 1, 256, True, False) is None  # explicit tile_K
+    assert f((10, 0), a, 256, 2, 2, None, True, False) is None  # A multicast
+    m_major = torch.empty(512, 16, dtype=torch.uint8).mT
+    assert f((10, 0), m_major, 256, 2, 1, None, True, False) is None  # m-major A
+    assert f((12, 0), a, 128, 1, 1, None, True, False) is None  # SM120
+
+
 # -- Split-K --
 
 

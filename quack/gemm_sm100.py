@@ -204,6 +204,8 @@ class GemmSm100(GemmTmaBase):
     """
 
     arch = 100
+    # Rows of the A TMA box when M < the CTA's M tile (host: gemm._sm100_short_a_box_rows).
+    tma_a_box_rows: Optional[int] = None
 
     EpilogueArguments = GemmTmaBase.EpilogueArguments
     EpilogueParams = GemmTmaBase.EpilogueParams
@@ -600,6 +602,28 @@ class GemmSm100(GemmTmaBase):
                 self.a_smem_load_layout_staged = quack_sm100_utils.make_smem_layout_cpasync_a(
                     self.tiled_mma, self.mma_tiler, self.a_dtype, self.ab_stage
                 )
+        # Short A box: load only the A rows that exist (M < CTA tile M) instead of a mostly
+        # out-of-bounds box, which is slow. The MMA still reads the whole tile; the rows past
+        # the box keep stale smem and only produce accumulator rows >= M, which the stores
+        # drop. An M-fold reduce sink would fold them in, so it keeps the full box.
+        self.a_box_rows = None
+        if const_expr(
+            self.tma_a_box_rows is not None
+            and self.blockscaled
+            and not self.gather_A
+            and not self.a_unpack
+            and self.a_major_mode == tcgen05.OperandMajorMode.K
+            and self.mma_tiler[2] * self.a_smem_dtype.width == 128 * 8
+            and self.tma_a_box_rows % 8 == 0
+            and self.tma_a_box_rows < self.cta_tile_shape_mnk[0]
+            and not self.epilogue_zero_fill_varlen_m(epilogue_args)
+        ):
+            self.a_box_rows = self.tma_a_box_rows
+            # Plain (M, K, stage) view of the A stages (same bytes as the MMA layout, as for
+            # gather_A); the box writes its first a_box_rows rows.
+            self.a_smem_load_layout_staged = quack_sm100_utils.make_smem_layout_cpasync_a(
+                self.tiled_mma, self.mma_tiler, self.a_smem_dtype, self.ab_stage
+            )
         self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(
             self.tiled_mma, self.mma_tiler, self.b_smem_dtype, self.ab_stage
         )
@@ -849,6 +873,20 @@ class GemmSm100(GemmTmaBase):
                     else (cutlass.TFloat32 if mA.element_type is Float32 else None)
                 ),
             )
+            if const_expr(self.a_box_rows is not None):
+                a_box_shape = (self.a_box_rows, self.mma_tiler[2])
+                a_box_atom = sm100_utils.make_smem_layout_atom(
+                    sm100_utils.get_smem_layout_atom_ab(
+                        self.a_major_mode, self.a_smem_dtype, a_box_shape
+                    ),
+                    self.a_smem_dtype,
+                )
+                tma_atom_a, tma_tensor_a = cpasync.make_tiled_tma_atom(
+                    a_op,
+                    mA_tma,
+                    cute.tile_to_shape(a_box_atom, a_box_shape, order=(0, 1)),
+                    a_box_shape,
+                )
         elif const_expr(self.use_tma_gather):
             # gather4 descriptor: box has 1 in the gathered dim, tile size in the contiguous dim.
             # varlen_m (K-major): box (1, tile_K), gather M rows at K offset
@@ -946,7 +984,10 @@ class GemmSm100(GemmTmaBase):
         # (sizeof_bits<ElementA> x cosize of the uint8-alloc smem layout).
         self.num_tma_load_bytes = cute.size_in_bytes(self.b_dtype, b_smem_layout)
         if const_expr(not self.gather_A or self.use_tma_gather):
-            self.num_tma_load_bytes += cute.size_in_bytes(self.a_dtype, a_smem_layout)
+            a_bytes = cute.size_in_bytes(self.a_dtype, a_smem_layout)
+            if const_expr(self.a_box_rows is not None):
+                a_bytes = a_bytes * self.a_box_rows // self.cta_tile_shape_mnk[0]
+            self.num_tma_load_bytes += a_bytes
         if const_expr(self.blockscaled):
             sfa_copy_size = cute.size_in_bytes(self.sf_dtype, sfa_smem_layout)
             sfb_copy_size = cute.size_in_bytes(self.sf_dtype, sfb_smem_layout)
@@ -1408,10 +1449,27 @@ class GemmSm100(GemmTmaBase):
                 copy_A, prefetch_A = None, None
                 if const_expr(not self.gather_A):
                     # (MMA, MMA_M, MMA_K, RestK)
-                    tCgA = thr_mma.partition_A(gA_mk)
-                    copy_A = copy_utils.tma_get_block_copy_fn(
-                        tma_atom_a, src_tensor=tCgA, dst_tensor=sA, tma_multicast=a_tma_multicast
-                    )
+                    if const_expr(self.a_box_rows is not None):
+                        # This CTA's tile starts at row tile_coord_mnkl[0] * cta_tile_m; the box
+                        # fills the first a_box_rows rows of each stage. (cluster_n == 1: no
+                        # A multicast.)
+                        a_box_shape = (self.a_box_rows, self.mma_tiler[2])
+                        rows_per_tile = self.cta_tile_shape_mnk[0] // self.a_box_rows
+                        gA_box = cute.local_tile(
+                            mA_mk, a_box_shape, (tile_coord_mnkl[0] * rows_per_tile, None)
+                        )
+                        sA_box = cute.flat_divide(sA, a_box_shape)[None, None, 0, 0, None]
+                        copy_A = copy_utils.tma_get_block_copy_fn(
+                            tma_atom_a, src_tensor=gA_box, dst_tensor=sA_box
+                        )
+                    else:
+                        tCgA = thr_mma.partition_A(gA_mk)
+                        copy_A = copy_utils.tma_get_block_copy_fn(
+                            tma_atom_a,
+                            src_tensor=tCgA,
+                            dst_tensor=sA,
+                            tma_multicast=a_tma_multicast,
+                        )
                 else:
                     # For varlen_m paths (TMA or cp.async): consume indices from
                     # a_prefetch_pipeline once per work tile.

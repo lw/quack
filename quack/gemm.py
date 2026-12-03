@@ -286,6 +286,31 @@ def gemm(
     return plan
 
 
+def _sm100_short_a_box_rows(
+    device_capacity, A, tile_M, cluster_M, cluster_N, tile_K, blockscaled, excluded
+):
+    """Rows of the A TMA box when M is smaller than one CTA's M tile, else None.
+
+    A TMA box whose rows are mostly out of bounds is slow on SM10x: at M=16 the full
+    128-row A box made blockscaled GEMMs 2-5x slower than cuBLAS. Loading only the
+    rows that exist fixes it. The MMA still reads the whole CTA tile, so the rows
+    past the box hold stale smem and their accumulator rows are garbage; that is
+    harmless when every row >= M is dropped at the store. Hence this is limited to
+    plain (non-varlen, non-gathered) blockscaled GEMMs without column-direction SF
+    output, and the kernel keeps the full box when an M-fold reduce sink is active.
+    Only the default 128-byte K tile (one swizzle atom along K) is handled.
+    """
+    if not blockscaled or excluded or device_capacity[0] not in (10, 11):
+        return None
+    if tile_K is not None or cluster_N != 1 or A.stride(-1) != 1:
+        return None
+    from quack.gemm_config import cta_tile_shape_m
+
+    cta_m = cta_tile_shape_m(tile_M, cluster_M, device_capacity[0], blockscaled=True)
+    rows = max(16, 1 << max(0, A.shape[-2] - 1).bit_length())
+    return rows if rows < cta_m else None
+
+
 def _build_gemm_plan(
     A,
     B,
@@ -521,6 +546,18 @@ def _build_gemm_plan(
         post_init_attrs.append(("rounding_mode", rounding_mode))
     if add_to_output:
         post_init_attrs.append(("add_to_output", True))
+    a_box_rows = _sm100_short_a_box_rows(
+        device_capacity,
+        A,
+        tile_M,
+        cluster_M,
+        cluster_N,
+        tile_K,
+        blockscaled,
+        excluded=varlen or gather_A or has_ag or SFDCol is not None,
+    )
+    if a_box_rows is not None:
+        post_init_attrs.append(("tma_a_box_rows", a_box_rows))
 
     epi_values = {
         "alpha": alpha,
