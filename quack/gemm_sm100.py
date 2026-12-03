@@ -3029,7 +3029,9 @@ class GemmSm100(GemmTmaBase):
                 is_valid = False
         mma_inst_n = mma_tiler_mnk[1] if mma_tiler_mnk[1] <= 256 else mma_tiler_mnk[1] // 2
         if not blockscaled:
-            if mma_inst_n not in range(32, 257, 32):
+            # tcgen05 dense MMA N is any multiple of 16 in [16, 256] (8 at M=64). 2-CTA
+            # tiles that are not a multiple of 32 are dtype/major dependent: see can_implement.
+            if mma_inst_n not in range(16, 257, 16):
                 is_valid = False
         else:
             # Blockscaled supports tile_n multiples of 64: the SF tmem datapath
@@ -3192,6 +3194,16 @@ class GemmSm100(GemmTmaBase):
             # Skip invalid mma tile shape and cluster shape
             if not GemmSm100.is_valid_mma_tiler_and_cluster_shape(
                 mma_tiler_mnk, cluster_shape_mn, blockscaled=False
+            ):
+                can_implement = False
+            # 2-CTA MMAs with N % 32 != 0 only for 8-bit K-major B: the 8-bit MN-major
+            # forms need N % 32 (tcgen05 shape rule), and with 16-bit B the trace aborts
+            # (in cute.slice_ of the staged B smem layout) for N = 48, 80, ..., 240.
+            mma_inst_n = mma_tiler_mnk[1] if mma_tiler_mnk[1] <= 256 else mma_tiler_mnk[1] // 2
+            if (
+                is_2cta_sm100(mma_tiler_mnk[0], cluster_shape_mn[0])
+                and mma_inst_n % 32 != 0
+                and not (ab_dtype.width == 8 and b_major == "k")
             ):
                 can_implement = False
             # Skip illegal problem shape for load/store alignment
